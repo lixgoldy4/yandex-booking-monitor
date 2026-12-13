@@ -102,6 +102,7 @@ def replace_query_value(url, key, value):
         updated.append((key, value))
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(updated), parts.fragment))
 
+
 def collect_slots():
     captured_dates = []
     timeslots_template = None
@@ -112,67 +113,142 @@ def collect_slots():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
-            context = browser.new_context(locale="ru-RU", timezone_id="Europe/Moscow")
+            context = browser.new_context(
+                locale="ru-RU",
+                timezone_id="Europe/Moscow"
+            )
             page = context.new_page()
+
+            def on_failed(request):
+                if "yandex" in request.url:
+                    print(
+                        "❌ Не удалось загрузить запрос:",
+                        urlsplit(request.url).path,
+                        request.failure
+                    )
 
             def on_response(response):
                 nonlocal timeslots_template, dates_template, dates_response_seen
+
+                path = urlsplit(response.url).path
+                if "/maps/api/slow/booking/" not in path:
+                    return
+
+                print(f"📡 Яндекс API: HTTP {response.status} — {path}")
+
                 try:
-                    url = response.url
-                    if "/maps/api/slow/booking/getDates" in url and response.status == 200:
-                        dates_template = url
+                    if response.status != 200:
+                        return
+
+                    payload = response.json()
+                    print(
+                        "📋 Формат ответа:",
+                        list(payload.keys()) if isinstance(payload, dict)
+                        else type(payload).__name__
+                    )
+
+                    if "/getDates" in path:
+                        dates_template = response.url
                         dates_response_seen = True
-                        payload = response.json()
-                        for item in payload.get("data", []) or []:
+                        data = payload.get("data", [])
+                        print("📅 Элементов календаря:", len(data or []))
+
+                        for item in data or []:
                             day = item.get("date")
                             if day:
                                 captured_dates.append(day)
-                    elif "/maps/api/slow/booking/getTimeslots" in url and response.status == 200:
-                        timeslots_template = timeslots_template or url
-                        payload = response.json()
-                        for item in payload.get("data", []) or []:
+
+                    elif "/getTimeslots" in path:
+                        timeslots_template = timeslots_template or response.url
+                        data = payload.get("data", [])
+                        print("🕒 Элементов расписания:", len(data or []))
+
+                        for item in data or []:
                             value = item.get("datetime")
                             if value:
                                 observed_slots.add(value)
-                except Exception:
-                    # An invalid response is not treated as an empty schedule.
-                    pass
 
+                except Exception as exc:
+                    print("⚠️ Ошибка разбора ответа:", repr(exc))
+
+            page.on("requestfailed", on_failed)
             page.on("response", on_response)
-            print("🌐 Открываю расписание Яндекс Карт в headless Chromium…")
+
+            print("🌐 Открываю расписание Яндекса…")
             try:
-                page.goto(BOOKING_URL, wait_until="commit", timeout=35000)
+                page.goto(
+                    BOOKING_URL,
+                    wait_until="commit",
+                    timeout=35000
+                )
             except Exception as exc:
-                print(f"⚠️ Навигация не завершилась штатно ({type(exc).__name__}); проверяю ответы API.")
-            page.wait_for_timeout(12000)
+                print("⚠️ Ошибка навигации:", repr(exc))
+
+            page.wait_for_timeout(20000)
+
+            print("🌐 Итоговый адрес:", urlsplit(page.url).path)
+            try:
+                print("📄 Заголовок страницы:", page.title())
+            except Exception:
+                pass
+
+            print("📅 Ответ getDates получен:", dates_response_seen)
+            print("📅 Дат найдено:", len(captured_dates))
+            print("🕒 Ответ getTimeslots получен:", bool(timeslots_template))
 
             if dates_response_seen and not captured_dates:
+                print("ℹ️ Яндекс вернул пустой календарь.")
                 return []
 
             if not (dates_template and timeslots_template and captured_dates):
                 raise RuntimeError(
-                    "Не удалось получить подтверждённые ответы календаря getDates/getTimeslots. "
-                    "Это ошибка проверки, а не отсутствие свободных окон."
+                    "Диагностика: Яндекс не передал все необходимые ответы. "
+                    "Смотри строки 📡, ❌ и 📅 выше."
                 )
 
             request_context = context.request
-            headers = {"Referer": BOOKING_URL, "Accept": "application/json, text/plain, */*"}
+            headers = {
+                "Referer": BOOKING_URL,
+                "Accept": "application/json, text/plain, */*"
+            }
+
             for day in sorted(set(captured_dates)):
-                target_url = replace_query_value(timeslots_template, "date", day)
-                api_response = request_context.get(target_url, headers=headers, timeout=20000)
+                target_url = replace_query_value(
+                    timeslots_template, "date", day
+                )
+                api_response = request_context.get(
+                    target_url,
+                    headers=headers,
+                    timeout=20000
+                )
+
+                print(
+                    f"📡 Расписание {day}: HTTP {api_response.status}"
+                )
+
                 if api_response.status != 200:
-                    raise RuntimeError(f"Яндекс вернул HTTP {api_response.status} для даты {day}.")
+                    raise RuntimeError(
+                        f"Яндекс вернул HTTP {api_response.status} для даты {day}."
+                    )
+
                 payload = api_response.json()
-                if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-                    raise RuntimeError(f"Неожиданный формат расписания для даты {day}.")
+                if not isinstance(payload, dict) or not isinstance(
+                    payload.get("data"), list
+                ):
+                    raise RuntimeError(
+                        f"Неожиданный формат расписания для даты {day}."
+                    )
+
                 for item in payload["data"]:
                     value = item.get("datetime")
                     if value:
                         observed_slots.add(value)
+
         finally:
             browser.close()
 
     return sorted(observed_slots)
+
 
 def main():
     if not BOT_TOKEN or not CHAT_ID:
@@ -210,7 +286,7 @@ def main():
 
     if not valid and (now - last_report).total_seconds() >= 3600:
         send_telegram(
-            "Ралиночка, проверил для тебя записи. Подходящих не найдено",
+            "Проверил для тебя записи. Подходящих не найдено",
             silent=True,
         )
         state["last_hourly_report_utc"] = now.isoformat()
